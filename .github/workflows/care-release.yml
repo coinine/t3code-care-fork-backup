@@ -55,7 +55,7 @@ jobs:
         uses: ./.github/actions/setup-ci-deps
         with:
           install-args: --frozen-lockfile
-      - run: node --test .github/scripts/care-release.test.cjs
+      - run: node --test .github/scripts/care-release.test.cjs .github/scripts/care-nightly.test.cjs
       - run: vp test run scripts/build-desktop-artifact.test.ts scripts/lib/server-compile-cache.test.ts packages/client-runtime/src/state/usage.test.ts
       - run: vp run check scripts/build-desktop-artifact.ts scripts/build-desktop-artifact.test.ts
 

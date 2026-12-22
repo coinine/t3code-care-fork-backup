@@ -1,0 +1,498 @@
+name: Care nightly build
+run-name: Care · nightly · ${{ inputs.force && 'force' || github.event_name }}
+
+on:
+  schedule:
+    # Daily at 03:00 UTC+8 (19:00 UTC).
+    - cron: "0 19 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "即使上游官方 Release 与 custom 无新提交也强制重新编译"
+        type: boolean
+        default: false
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: care-nightly
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      issues: write
+    outputs:
+      should_build: ${{ steps.merge.outputs.should_build }}
+      merged_sha: ${{ steps.merge.outputs.merged_sha }}
+      custom_sha: ${{ steps.fetch.outputs.custom_sha }}
+      upstream_sha: ${{ steps.fetch.outputs.upstream_sha }}
+      upstream_tag: ${{ steps.upstream_release.outputs.upstream_tag }}
+      base_version: ${{ steps.merge.outputs.base_version }}
+      date: ${{ steps.merge.outputs.date }}
+      care_version: ${{ steps.merge.outputs.care_version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa451551a30e30af803 # v6.1.0
+        with:
+          ref: custom
+          fetch-depth: 0
+      - id: upstream_release
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        with:
+          script: |
+            await require('./.github/scripts/care-nightly.cjs').resolveLatestUpstreamRelease({
+              github,
+              core,
+            })
+      - id: fetch
+        env:
+          UPSTREAM_TAG: ${{ steps.upstream_release.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/pingdotgg/t3code.git
+          git fetch --no-tags upstream "refs/tags/${UPSTREAM_TAG}:refs/tags/${UPSTREAM_TAG}"
+          git fetch --no-tags origin main custom
+
+          # When running in a fork, always base on the latest As-Care/t3code-care:custom.
+          if [[ "$GITHUB_REPOSITORY" != "As-Care/t3code-care" ]]; then
+            git remote add care-upstream https://github.com/As-Care/t3code-care.git
+            git fetch --no-tags care-upstream custom
+            base_ref="care-upstream/custom"
+          else
+            base_ref="origin/custom"
+          fi
+
+          custom_sha="$(git rev-parse "$base_ref")"
+          upstream_sha="$(git rev-parse "${UPSTREAM_TAG}^{commit}")"
+          echo "base_ref=$base_ref" >> "$GITHUB_OUTPUT"
+          echo "custom_sha=$custom_sha" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
+
+          # Keep origin/main synced with the latest official release commit when fast-forwardable.
+          if git merge-base --is-ancestor origin/main "$upstream_sha"; then
+            if [[ "$(git rev-parse origin/main)" != "$upstream_sha" ]]; then
+              git push origin "${upstream_sha}:refs/heads/main"
+            fi
+          fi
+      - id: skip_check
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        env:
+          FORCE_BUILD: ${{ inputs.force || 'false' }}
+          CUSTOM_SHA: ${{ steps.fetch.outputs.custom_sha }}
+          UPSTREAM_SHA: ${{ steps.fetch.outputs.upstream_sha }}
+          UPSTREAM_TAG: ${{ steps.upstream_release.outputs.upstream_tag }}
+        with:
+          script: |
+            await require('./.github/scripts/care-nightly.cjs').checkSkip({
+              github,
+              context,
+              core,
+              force: process.env.FORCE_BUILD,
+              customSha: process.env.CUSTOM_SHA,
+              upstreamSha: process.env.UPSTREAM_SHA,
+              upstreamTag: process.env.UPSTREAM_TAG,
+            })
+      - id: merge
+        if: steps.skip_check.outputs.skip != 'true'
+        env:
+          BASE_REF: ${{ steps.fetch.outputs.base_ref }}
+          UPSTREAM_SHA: ${{ steps.fetch.outputs.upstream_sha }}
+          UPSTREAM_TAG: ${{ steps.upstream_release.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          git checkout -B nightly "$BASE_REF"
+          if git merge --no-edit -m "chore(nightly): merge upstream pingdotgg/t3code ${UPSTREAM_TAG}" "$UPSTREAM_SHA"; then
+            merged_sha="$(git rev-parse HEAD)"
+            raw_version="$(node -p "require('./apps/desktop/package.json').version")"
+            base_version="$(node -e "console.log(require('./.github/scripts/care-nightly.cjs').normalizeBaseVersion(process.argv[1]))" "$raw_version")"
+            build_date="$(TZ=Asia/Shanghai date +%Y-%m-%d)"
+            compact_date="${build_date//-/}"
+            care_version="nightly-${compact_date}-${merged_sha:0:8}"
+
+            git push --force origin HEAD:refs/heads/nightly
+
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "conflict=false" >> "$GITHUB_OUTPUT"
+            echo "merged_sha=$merged_sha" >> "$GITHUB_OUTPUT"
+            echo "base_version=$base_version" >> "$GITHUB_OUTPUT"
+            echo "date=$build_date" >> "$GITHUB_OUTPUT"
+            echo "care_version=$care_version" >> "$GITHUB_OUTPUT"
+          else
+            git diff --name-only --diff-filter=U > "$RUNNER_TEMP/conflicts.txt" || true
+            git merge --abort || true
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "conflict=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Report merge conflict issue
+        if: steps.merge.outputs.conflict == 'true'
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        env:
+          CUSTOM_SHA: ${{ steps.fetch.outputs.custom_sha }}
+          UPSTREAM_SHA: ${{ steps.fetch.outputs.upstream_sha }}
+          UPSTREAM_TAG: ${{ steps.upstream_release.outputs.upstream_tag }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const conflicts = fs.existsSync(`${process.env.RUNNER_TEMP}/conflicts.txt`)
+              ? fs.readFileSync(`${process.env.RUNNER_TEMP}/conflicts.txt`, 'utf8').split(/\r?\n/u).filter(Boolean)
+              : [];
+            const res = await require('./.github/scripts/care-nightly.cjs').reportConflict({
+              github,
+              context,
+              customSha: process.env.CUSTOM_SHA,
+              upstreamSha: process.env.UPSTREAM_SHA,
+              upstreamTag: process.env.UPSTREAM_TAG,
+              conflicts,
+              runUrl: process.env.RUN_URL,
+            });
+            core.warning(`Upstream release merge conflicted (${conflicts.length} files). ${res.action} issue #${res.number}.`);
+      - name: Close resolved conflict issue
+        if: steps.merge.outputs.should_build == 'true'
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        env:
+          MERGED_SHA: ${{ steps.merge.outputs.merged_sha }}
+          CUSTOM_SHA: ${{ steps.fetch.outputs.custom_sha }}
+          UPSTREAM_SHA: ${{ steps.fetch.outputs.upstream_sha }}
+          UPSTREAM_TAG: ${{ steps.upstream_release.outputs.upstream_tag }}
+        with:
+          script: |
+            await require('./.github/scripts/care-nightly.cjs').resolveConflictIssue({
+              github,
+              context,
+              mergedSha: process.env.MERGED_SHA,
+              customSha: process.env.CUSTOM_SHA,
+              upstreamSha: process.env.UPSTREAM_SHA,
+              upstreamTag: process.env.UPSTREAM_TAG,
+            });
+
+  check:
+    needs: sync
+    if: needs.sync.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - &checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa451551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.sync.outputs.merged_sha }}
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+      - &drop
+        uses: ./.github/actions/drop-checkout-credentials
+      - &setup
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --frozen-lockfile
+      - run: node --test .github/scripts/care-release.test.cjs .github/scripts/care-nightly.test.cjs
+      - run: vp test run scripts/build-desktop-artifact.test.ts scripts/lib/server-compile-cache.test.ts packages/client-runtime/src/state/usage.test.ts
+      - run: vp run check scripts/build-desktop-artifact.ts scripts/build-desktop-artifact.test.ts
+
+  mac:
+    needs: [sync, check]
+    runs-on: macos-15
+    timeout-minutes: 45
+    environment: care-macos
+    env:
+      VERSION: ${{ needs.sync.outputs.base_version }}
+      T3CODE_CARE_VERSION: ${{ needs.sync.outputs.care_version }}
+      T3CODE_DESKTOP_UPDATE_REPOSITORY: ${{ github.repository }}
+    steps:
+      - *checkout
+      - *drop
+      - name: Select Xcode 26 for Apple Speech SDK
+        run: |
+          set -euo pipefail
+          sdk_major="$(xcrun --sdk macosx --show-sdk-version 2>/dev/null | cut -d. -f1 || echo 0)"
+          if [[ "$sdk_major" -lt 26 ]]; then
+            xcode_app="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | grep -vi beta | sort -V | tail -n 1 || true)"
+            if [[ -z "$xcode_app" ]]; then
+              xcode_app="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+            fi
+            if [[ -z "$xcode_app" ]]; then
+              echo "No Xcode 26 installation found on runner. Installed Xcodes:" >&2
+              ls -d /Applications/Xcode*.app >&2 || true
+              exit 1
+            fi
+            sudo xcode-select -s "$xcode_app/Contents/Developer"
+          fi
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+      - *setup
+      - name: Prepare macOS local signing identity
+        env:
+          P12: ${{ secrets.CARE_P12 }}
+          PASSWORD: ${{ secrets.CARE_P12_PASSWORD }}
+          FIXED_IDENTITY: EE36BB695F3485DA75DCFAE2B93C26D652D86774
+        run: |
+          set -euo pipefail
+          umask 077
+          keychain="$RUNNER_TEMP/care.keychain-db"
+          pass=$(openssl rand -hex 32)
+          trap 'rm -f "$RUNNER_TEMP/care.p12" "$RUNNER_TEMP/ephemeral.key" "$RUNNER_TEMP/ephemeral.cnf"' EXIT
+          security create-keychain -p "$pass" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$pass" "$keychain"
+          security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
+
+          if [[ -n "$P12" && -n "$PASSWORD" ]]; then
+            printf %s "$P12" | base64 -D > "$RUNNER_TEMP/care.p12"
+            security import "$RUNNER_TEMP/care.p12" -k "$keychain" -P "$PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple: -s -k "$pass" "$keychain" >/dev/null
+            security find-certificate -c 'T3 Code Care Local Signing' -p "$keychain" > "$RUNNER_TEMP/care.pem"
+            sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$RUNNER_TEMP/care.pem"
+            identity="$FIXED_IDENTITY"
+          else
+            echo "::notice::CARE_P12 not configured; generating an ephemeral local code-signing identity for this nightly build."
+            cat > "$RUNNER_TEMP/ephemeral.cnf" <<'EOF'
+          [req]
+          distinguished_name = dn
+          x509_extensions = ext
+          prompt = no
+          [dn]
+          CN = T3 Code Care Nightly Ephemeral Signing
+          [ext]
+          basicConstraints = critical,CA:FALSE
+          keyUsage = critical,digitalSignature
+          extendedKeyUsage = critical,codeSigning
+          EOF
+            openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+              -keyout "$RUNNER_TEMP/ephemeral.key" \
+              -out "$RUNNER_TEMP/care.pem" \
+              -config "$RUNNER_TEMP/ephemeral.cnf"
+            openssl pkcs12 -export -legacy \
+              -out "$RUNNER_TEMP/care.p12" \
+              -inkey "$RUNNER_TEMP/ephemeral.key" \
+              -in "$RUNNER_TEMP/care.pem" \
+              -passout "pass:$pass"
+            security import "$RUNNER_TEMP/care.p12" -k "$keychain" -P "$pass" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple: -s -k "$pass" "$keychain" >/dev/null
+            sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$RUNNER_TEMP/care.pem"
+            identity="$(openssl x509 -in "$RUNNER_TEMP/care.pem" -noout -fingerprint -sha1 | cut -d= -f2 | tr -d ':' | tr '[:lower:]' '[:upper:]')"
+          fi
+
+          security find-identity -v -p codesigning | grep -F "$identity"
+          echo "T3CODE_MACOS_LOCAL_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+      - name: Build signed Mac nightly installer
+        run: |
+          export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          export CPLUS_INCLUDE_PATH="$SDKROOT/usr/include/c++/v1"
+          unset GITHUB_REPOSITORY
+          vp run dist:desktop:artifact --platform mac --target dmg --arch arm64 --build-version "$VERSION"
+      - name: Remove temporary signing keychain
+        if: always()
+        timeout-minutes: 2
+        run: |
+          keychain="$RUNNER_TEMP/care.keychain-db"
+          if [[ -f "$keychain" ]]; then
+            security lock-keychain "$keychain"
+            security list-keychains -d user -s "$HOME/Library/Keychains/login.keychain-db"
+            rm -f "$keychain" "$keychain"-*
+          fi
+          rm -f "$RUNNER_TEMP/care.pem" "$RUNNER_TEMP/care.p12"
+      - name: Verify disk image and open a test thread
+        run: |
+          set -euo pipefail
+          mkdir care-installers
+          image="T3-Code-Care-nightly-arm64.dmg"
+          mv release/*.dmg "care-installers/$image"
+          hdiutil verify "care-installers/$image"
+          mount="$RUNNER_TEMP/care-mount"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "care-installers/$image"
+          trap 'hdiutil detach "$mount" -force' EXIT
+          app="$mount/T3 Code (Care).app"
+          node scripts/smoke-desktop-app.ts --executable "$app/Contents/MacOS/T3 Code (Care)"
+          cd care-installers
+          shasum -a 256 "$image" > "$image.sha256"
+      - &upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: care-nightly-${{ runner.os }}
+          path: care-installers/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  wsl:
+    needs: [sync, check]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      VERSION: ${{ needs.sync.outputs.base_version }}
+    steps:
+      - *checkout
+      - *drop
+      - *setup
+      - name: Build Linux runtime for Windows
+        run: |
+          set -euo pipefail
+          command -v patchelf || { sudo apt-get update && sudo apt-get install -y patchelf; }
+          node scripts/update-release-package-versions.ts "$VERSION"
+          vp run --filter t3 build
+          node scripts/apply-web-brand-assets.ts production apps/server/dist/client
+          node apps/server/scripts/cli.ts build-exe --verbose
+          cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target x86_64-unknown-linux-gnu
+          mkdir -p "$RUNNER_TEMP/monitor/linux-x64"
+          cp native/resource-monitor/target/x86_64-unknown-linux-gnu/release/t3-resource-monitor "$RUNNER_TEMP/monitor/linux-x64/"
+          node scripts/build-cli-archive.ts --platform linux --arch x64 --version "$VERSION" --resource-monitor-dir "$RUNNER_TEMP/monitor" --output-dir wsl
+          node scripts/smoke-cli-archive.ts --archive wsl/*.tar.gz --expect-version "$VERSION"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-wsl-runtime
+          path: wsl/*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  windows:
+    needs: [sync, check, wsl]
+    runs-on: windows-2025
+    timeout-minutes: 50
+    env:
+      VERSION: ${{ needs.sync.outputs.base_version }}
+      T3CODE_CARE_VERSION: ${{ needs.sync.outputs.care_version }}
+      T3CODE_DESKTOP_UPDATE_REPOSITORY: ${{ github.repository }}
+    steps:
+      - run: git config --global core.longpaths true
+      - *checkout
+      - *drop
+      - uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb
+        with:
+          node-version-file: package.json
+          cache: false
+          run-install: false
+      - run: vp install --frozen-lockfile
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: nightly-wsl-runtime
+          path: wsl
+      - name: Build Windows x64 nightly installer with WSL
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset GITHUB_REPOSITORY
+          vp run dist:desktop:artifact --platform win --target nsis --arch x64 --build-version "$VERSION" --wsl-runtime "wsl/t3-$VERSION-linux-x64.tar.gz"
+          mkdir care-installers
+          exe="T3-Code-Care-nightly-x64.exe"
+          mv release/*.exe "care-installers/$exe"
+          cd care-installers
+          sha256sum "$exe" > "$exe.sha256"
+      - *upload
+
+  publish:
+    needs: [sync, mac, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    outputs:
+      release_url: ${{ steps.pub.outputs.release_url }}
+    env:
+      CUSTOM_SHA: ${{ needs.sync.outputs.custom_sha }}
+      UPSTREAM_SHA: ${{ needs.sync.outputs.upstream_sha }}
+      UPSTREAM_TAG: ${{ needs.sync.outputs.upstream_tag }}
+      MERGED_SHA: ${{ needs.sync.outputs.merged_sha }}
+      BASE_VERSION: ${{ needs.sync.outputs.base_version }}
+      CARE_VERSION: ${{ needs.sync.outputs.care_version }}
+      BUILD_DATE: ${{ needs.sync.outputs.date }}
+    steps:
+      - name: Read only the publisher scripts from the trusted workflow commit
+        run: |
+          git init .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git fetch --depth=1 --filter=blob:none --no-tags origin "$GITHUB_SHA"
+          git checkout FETCH_HEAD -- .github/scripts/care-release.cjs .github/scripts/care-nightly.cjs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: care-nightly-*
+          merge-multiple: true
+          path: assets
+      - id: pub
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        with:
+          script: |
+            await require('./.github/scripts/care-nightly.cjs').publishNightly({
+              github,
+              context,
+              core,
+              meta: {
+                customSha: process.env.CUSTOM_SHA,
+                upstreamSha: process.env.UPSTREAM_SHA,
+                upstreamTag: process.env.UPSTREAM_TAG,
+                mergedSha: process.env.MERGED_SHA,
+                baseVersion: process.env.BASE_VERSION,
+                careVersion: process.env.CARE_VERSION,
+                date: process.env.BUILD_DATE,
+              },
+            })
+
+  pr_to_care:
+    needs: [sync, publish]
+    if: github.repository != 'As-Care/t3code-care'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      CUSTOM_SHA: ${{ needs.sync.outputs.custom_sha }}
+      UPSTREAM_SHA: ${{ needs.sync.outputs.upstream_sha }}
+      UPSTREAM_TAG: ${{ needs.sync.outputs.upstream_tag }}
+      MERGED_SHA: ${{ needs.sync.outputs.merged_sha }}
+      CARE_VERSION: ${{ needs.sync.outputs.care_version }}
+      BUILD_DATE: ${{ needs.sync.outputs.date }}
+      RELEASE_URL: ${{ needs.publish.outputs.release_url }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Read publisher script from trusted workflow commit
+        run: |
+          git init .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git fetch --depth=1 --filter=blob:none --no-tags origin "$GITHUB_SHA"
+          git checkout FETCH_HEAD -- .github/scripts/care-release.cjs .github/scripts/care-nightly.cjs
+      - name: Create or update daily PR to As-Care/t3code-care
+        if: ${{ secrets.UPSTREAM_PR_TOKEN != '' }}
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        with:
+          github-token: ${{ secrets.UPSTREAM_PR_TOKEN }}
+          script: |
+            const res = await require('./.github/scripts/care-nightly.cjs').ensureUpstreamPr({
+              github,
+              context,
+              core,
+              meta: {
+                customSha: process.env.CUSTOM_SHA,
+                upstreamSha: process.env.UPSTREAM_SHA,
+                upstreamTag: process.env.UPSTREAM_TAG,
+                mergedSha: process.env.MERGED_SHA,
+                careVersion: process.env.CARE_VERSION,
+                date: process.env.BUILD_DATE,
+                releaseUrl: process.env.RELEASE_URL,
+                runUrl: process.env.RUN_URL,
+              },
+            });
+            core.notice(`Upstream PR to As-Care/t3code-care: ${res.action}${res.url ? ' ' + res.url : ''}`);
+      - name: Provide one-click PR link when UPSTREAM_PR_TOKEN is not configured
+        if: ${{ secrets.UPSTREAM_PR_TOKEN == '' }}
+        run: |
+          owner="${GITHUB_REPOSITORY%%/*}"
+          repo="${GITHUB_REPOSITORY#*/}"
+          url="https://github.com/As-Care/t3code-care/compare/custom...${owner}:${repo}:nightly?expand=1"
+          echo "::notice::Configure repository secret UPSTREAM_PR_TOKEN (PAT with public_repo/pull_requests:write) to auto-open daily PRs to As-Care/t3code-care. One-click PR link: ${url}"
+          {
+            echo "### Daily PR to As-Care/t3code-care"
+            echo ""
+            echo "Secret \`UPSTREAM_PR_TOKEN\` 未配置，因此未能自动创建跨仓库 PR。"
+            echo ""
+            echo "- 一键发起 PR：${url}"
+            echo "- 配置 \`UPSTREAM_PR_TOKEN\`（具有 \`public_repo\` 权限的 PAT）后，每次 Nightly 编译完成将自动创建/更新到 \`As-Care/t3code-care:custom\` 的 PR。"
+          } >> "$GITHUB_STEP_SUMMARY"
